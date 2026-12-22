@@ -160,7 +160,7 @@ class MakerBox extends StatelessWidget {
       child: GestureDetector(
         key: const Key('maker-box'),
         behavior: HitTestBehavior.opaque,
-        onTap: () => openLink(context, onOpen, kTelegramUrl),
+        onTap: () => openLink(context, onOpen, kMakerTelegramUrl),
         child: const Glass(
           radius: 16,
           blur: 14,
@@ -265,14 +265,7 @@ class AboutSheet extends StatelessWidget {
                   leading: const _GlyphCircle(icon: Icons.person_rounded, colors: [Color(0xFFA08CFF), Color(0xFF6A55F0)]),
                   title: s.t('maker'),
                   value: kMakerId,
-                ),
-                const SizedBox(height: 8),
-                _AboutRow(
-                  key: const Key('about-github'),
-                  leading: const _GlyphCircle(icon: Icons.code_rounded, colors: [Color(0xFF4A4F6A), Color(0xFF1A1D3A)]),
-                  title: s.t('github'),
-                  value: linkLabel(kGithubUrl),
-                  onTap: () => openLink(context, onOpen, kGithubUrl),
+                  onTap: () => openLink(context, onOpen, kMakerTelegramUrl),
                 ),
                 const SizedBox(height: 8),
                 _AboutRow(

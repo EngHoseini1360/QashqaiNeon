@@ -1,4 +1,4 @@
-// About / maker info: maker id (GitHub) and the Neon apps Telegram channel.
+// About / maker info: Qashqai Neon
 const String kAppVersion = '2.1.0';
 const int kAppBuild = 14;
 
@@ -10,11 +10,11 @@ const String kMihomoVersion = String.fromEnvironment('MIHOMO_VERSION', defaultVa
 /// Mihomo is always the front core; v2.0.0 adds Aether (WARP, gool, Psiphon, Tor) behind it and
 /// v2.1.0 the OpenVPN engine (VPN Gate servers).
 const String kCoreLabel = 'Mihomo';
-const String kMakerId = 'saeedbzdev';
-const String kTelegramUrl = 'https://t.me/neonappsupdate';
+const String kMakerId = 'A.Hoseinipour';
+const String kTelegramUrl = 'https://t.me/QashqaiVPN';
+const String kMakerTelegramUrl = 'https://t.me/EngHosseinipour';
 /// Bundled Aether release (CluvexStudio/Aether, official prebuilt).
 const String kAetherVersion = '2.5.0';
-const String kGithubUrl = 'https://github.com/saeedBzdev';
 
 /// Display forms of the links (no scheme).
 String linkLabel(String url) => url.replaceFirst(RegExp(r'^https?://'), '');
