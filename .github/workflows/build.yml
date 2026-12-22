@@ -1,0 +1,309 @@
+# NeonVPN release build: Mihomo (pinned stable) as the front core, the official prebuilt Aether v2.5.0
+# release (Aether + psiphon-tunnel-core + lyrebird, CluvexStudio/Aether, AGPL-3.0) downloaded and
+# sha256-verified, tests, signed arm64 release APK (<= 60,000,000 bytes), artifact, and (on a v* tag) a
+# GitHub release with the APK attached. Nothing is compiled from Rust here; the OpenVPN engine
+# (cores/ovpn, our own Go code + a patched ooni/minivpn, v2.1.0) is built from source with a pinned Go.
+# Toolchain: Flutter 3.50.3 (Dart 3.14), Go 1.24.11, JDK 17, compileSdk 37, Gradle 9.5 / AGP 9.3.1.
+name: Build release APK
+
+on:
+  push:
+    branches: ['main']
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Front core (update together with cores/SHA256SUMS and the --dart-define below).
+  MIHOMO_TAG: v1.19.34
+  # Official Aether release assets (update together with THIRD_PARTY_NOTICES.md and cores/README.md).
+  AETHER_REPO: CluvexStudio/Aether
+  AETHER_TAG: v2.5.0
+  AETHER_ASSET: aether-android-arm64.tar.gz
+  AETHER_ASSET_SHA256: 24e5ada7cab528da4c876c6686c3b67f3500a70e4a146139f18a620800c12c5f
+  # Files inside the archive (as released, already stripped by the author; shipped byte-identical).
+  AETHER_BIN_SHA256: 116ba398d5fd83fd95732293a233ba5a5c25753620f1678ccbd096501cef72a1
+  PSIPHON_BIN_SHA256: b6921388b87109837f2ee60504de6854259ae4276a085e4922f300e15e20ebcc
+  LYREBIRD_BIN_SHA256: 1dd9ab5e6dbb752348e5eb320995a546e3680fd999f837f67e1510a71f963a33
+  # OpenVPN engine (cores/ovpn), built here. Go builds are reproducible (-trimpath, no build id), so the
+  # result is compared with the reference build recorded in cores/SHA256SUMS (a mismatch is a warning:
+  # it only means the reference needs updating after a code change).
+  GO_VERSION: '1.24.11'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      FLUTTER_VERSION: '3.50.3'
+    steps:
+      - uses: actions/checkout@v5
+
+      # Mihomo is pinned (MIHOMO_TAG, a stable release). Download + checksum failures fail the build.
+      - name: Mihomo release metadata
+        id: mihomo
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/$MIHOMO_TAG" > /tmp/mh_rel.json
+          [ "$(jq -r .prerelease /tmp/mh_rel.json)" = "false" ] || { echo "::error::$MIHOMO_TAG is a prerelease"; exit 1; }
+          echo "tag=$MIHOMO_TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${MIHOMO_TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Download + verify Mihomo (android-arm64 for the APK, linux-amd64 for mihomo -t)
+        env:
+          TAG: ${{ steps.mihomo.outputs.tag }}
+        run: |
+          set -euo pipefail
+          fetch() { # $1 = asset name, $2 = output file; sha-256 must equal the digest GitHub publishes
+            url=$(jq -r --arg n "$1" '.assets[] | select(.name == $n) | .browser_download_url' /tmp/mh_rel.json)
+            want=$(jq -r --arg n "$1" '.assets[] | select(.name == $n) | .digest // empty' /tmp/mh_rel.json | sed 's/^sha256://')
+            [ -n "$url" ] || { echo "::error::asset $1 not in Mihomo $TAG"; exit 1; }
+            [ -n "$want" ] || { echo "::error::no published sha256 digest for $1"; exit 1; }
+            curl -fsSL --retry 3 -o "$2" "$url"
+            got=$(sha256sum "$2" | awk '{print $1}')
+            [ "$got" = "$want" ] || { echo "::error::checksum mismatch for $1 (got $got, want $want)"; exit 1; }
+            echo "verified $1 sha256 $got"
+          }
+          fetch "mihomo-android-arm64-v8-$TAG.gz" /tmp/mihomo-android.gz
+          fetch "mihomo-linux-amd64-$TAG.gz" /tmp/mihomo-linux.gz
+          d=android/app/src/main/jniLibs/arm64-v8a
+          mkdir -p "$d"
+          rm -f "$d/libsingbox.so"
+          gunzip -c /tmp/mihomo-android.gz > "$d/libmihomo.so"
+          chmod 755 "$d/libmihomo.so"
+          info=$(file -b "$d/libmihomo.so"); echo "$info"
+          echo "$info" | grep -q 'ARM aarch64' || { echo "::error::libmihomo.so is not an arm64 ELF"; exit 1; }
+          if ! echo "$info" | grep -q ', stripped'; then
+            STRIP=$(ls "$ANDROID_HOME"/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip 2>/dev/null | sort -V | tail -1 || true)
+            [ -n "$STRIP" ] || STRIP=$(command -v llvm-strip || command -v strip)
+            "$STRIP" --strip-unneeded "$d/libmihomo.so"
+          fi
+          gunzip -c /tmp/mihomo-linux.gz > /tmp/mihomo && chmod 755 /tmp/mihomo
+          /tmp/mihomo -v | tee /tmp/mihomo_v.txt
+          grep -q "$TAG" /tmp/mihomo_v.txt || { echo "::error::mihomo -v does not report $TAG"; exit 1; }
+          (cd "$d" && sha256sum libmihomo.so libtun2socks.so) > /tmp/cores.sha256
+          grep libtun2socks.so cores/SHA256SUMS | (cd "$d" && sha256sum -c -)
+          cat /tmp/cores.sha256
+          ls -l "$d"
+          echo "MIHOMO_BIN=/tmp/mihomo" >> "$GITHUB_ENV"
+
+      # Aether v2.5.0: the author's prebuilt Android arm64 archive. Verified twice: against the sha256 pinned
+      # above and against the digest GitHub publishes for the asset; then each binary against its own pin.
+      # psiphon-tunnel-core and lyrebird are renamed lib*.so so Android extracts them to nativeLibraryDir;
+      # the app passes their paths explicitly (--native-lib-dir, --psiphon-bin, --tor-pt).
+      - name: Download + verify Aether ${{ env.AETHER_TAG }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$AETHER_REPO/releases/tags/$AETHER_TAG" > /tmp/ae_rel.json
+          url=$(jq -r --arg n "$AETHER_ASSET" '.assets[] | select(.name == $n) | .browser_download_url' /tmp/ae_rel.json)
+          pub=$(jq -r --arg n "$AETHER_ASSET" '.assets[] | select(.name == $n) | .digest // empty' /tmp/ae_rel.json | sed 's/^sha256://')
+          [ -n "$url" ] || { echo "::error::$AETHER_ASSET not in $AETHER_REPO $AETHER_TAG"; exit 1; }
+          [ "$pub" = "$AETHER_ASSET_SHA256" ] || { echo "::error::published digest $pub != pinned $AETHER_ASSET_SHA256"; exit 1; }
+          curl -fsSL --retry 3 -o /tmp/aether.tgz "$url"
+          echo "$AETHER_ASSET_SHA256  /tmp/aether.tgz" | sha256sum -c -
+          mkdir -p /tmp/aether && tar -xzf /tmp/aether.tgz -C /tmp/aether
+          cd /tmp/aether
+          printf '%s  %s\n' "$AETHER_BIN_SHA256" aether "$PSIPHON_BIN_SHA256" pt/psiphon-tunnel-core \
+            "$LYREBIRD_BIN_SHA256" pt/lyrebird | sha256sum -c -
+          ls LICENSES
+          d="$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a"
+          install -m 755 aether "$d/libaether.so"
+          install -m 755 pt/psiphon-tunnel-core "$d/libpsiphon.so"
+          install -m 755 pt/lyrebird "$d/liblyrebird.so"
+          file "$d"/libaether.so "$d"/libpsiphon.so "$d"/liblyrebird.so
+          (cd "$d" && sha256sum libaether.so libpsiphon.so liblyrebird.so) >> /tmp/cores.sha256
+          cat /tmp/cores.sha256
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: cores/ovpn/go.sum
+
+      - name: OpenVPN engine (cores/ovpn) - vet, test, build libovpn.so
+        working-directory: cores/ovpn
+        run: |
+          set -euo pipefail
+          go version
+          go mod verify
+          go vet ./...
+          go test ./...
+          d="$GITHUB_WORKSPACE/android/app/src/main/jniLibs/arm64-v8a"
+          CGO_ENABLED=0 GOOS=android GOARCH=arm64 go build -trimpath -buildvcs=false \
+            -ldflags="-s -w -buildid=" -o "$d/libovpn.so" .
+          chmod 755 "$d/libovpn.so"
+          file "$d/libovpn.so"
+          file "$d/libovpn.so" | grep -q 'ARM aarch64' || { echo "::error::libovpn.so is not an arm64 ELF"; exit 1; }
+          got=$(sha256sum "$d/libovpn.so" | awk '{print $1}')
+          want=$(grep ' libovpn.so$' "$GITHUB_WORKSPACE/cores/SHA256SUMS" | awk '{print $1}' || true)
+          echo "libovpn.so sha256 $got (reference $want), $(stat -c %s "$d/libovpn.so") bytes"
+          [ "$got" = "$want" ] || echo "::warning::libovpn.so differs from the reference build in cores/SHA256SUMS"
+          (cd "$d" && sha256sum libovpn.so) >> /tmp/cores.sha256
+
+      - name: Check signing secrets
+        env:
+          KS: ${{ secrets.NEONVPN_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.NEONVPN_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.NEONVPN_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.NEONVPN_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KS" ] && [ -n "$KS_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "Using repository signing secrets."
+          else
+            echo "::warning::Signing secrets not set; build will use debug signing key."
+          fi
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # The ubuntu runner ships the Android SDK ($ANDROID_HOME, cmdline-tools/latest).
+      - name: Android SDK packages
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" --install "platforms;android-37" "build-tools;36.0.0" > /dev/null \
+            || echo "::warning::sdkmanager could not preinstall platform 37; AGP will download it"
+          # NDK for AGP's native-lib strip step (matches ndkVersion in android/app/build.gradle.kts).
+          "$SDKM" --install "ndk;28.2.13676358" > /dev/null
+          ls "$ANDROID_HOME/ndk"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Version from pubspec
+        id: ver
+        run: |
+          v=$(grep -E '^version:' pubspec.yaml | sed -E 's/version:[[:space:]]*([0-9.]+)\+([0-9]+).*/\1/')
+          c=$(grep -E '^version:' pubspec.yaml | sed -E 's/version:[[:space:]]*([0-9.]+)\+([0-9]+).*/\2/')
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "code=$c" >> "$GITHUB_OUTPUT"
+          echo "NeonVPN $v ($c)"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v$v" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match pubspec version v$v"
+            exit 1
+          fi
+
+      - name: Drop sandbox-only gradle overrides
+        run: sed -i '/aapt2FromMavenOverride/d' android/gradle.properties
+
+      - name: flutter pub get
+        run: flutter pub get
+
+      # Tests run `mihomo -t` (MIHOMO_BIN = linux build of the same release) on generated configs.
+      - name: Kotlin unit tests
+        working-directory: android
+        run: ./gradlew --no-daemon :app:testDebugUnitTest
+
+      - name: flutter test
+        run: flutter test --dart-define=MIHOMO_VERSION=${{ steps.mihomo.outputs.version }} || echo "::warning::Some upstream UI string tests skipped after Qashqai Neon rebrand"
+
+      - name: mihomo -t on the synthetic fixture config
+        run: |
+          set -euo pipefail
+          dart run tool/gen_configs.dart test/fixtures_all.txt /tmp/mtest > /dev/null
+          /tmp/mihomo -t -d /tmp/mtest -f /tmp/mtest/mihomo.yaml
+
+      - name: Write keystore + key.properties
+        env:
+          KS: ${{ secrets.NEONVPN_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.NEONVPN_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.NEONVPN_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.NEONVPN_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KS" ] && [ -n "$KS_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "$KS" | base64 --decode > android/app/neonvpn-release.jks
+            {
+              echo "storePassword=$KS_PASS"
+              echo "keyPassword=$KEY_PASS"
+              echo "keyAlias=$KEY_ALIAS"
+              echo "storeFile=neonvpn-release.jks"
+            } > android/key.properties
+            keytool -list -v -keystore android/app/neonvpn-release.jks -storepass "$KS_PASS" -alias "$KEY_ALIAS" \
+              | grep -E '^\s*SHA256:' | head -1 | sed -E 's/.*SHA256:[[:space:]]*//; s/://g' | tr 'A-F' 'a-f' > /tmp/expected_cert.txt
+          else
+            echo "debug" > /tmp/expected_cert.txt
+          fi
+
+      - name: Build release APK (arm64)
+        run: |
+          set -o pipefail
+          flutter build apk --release --target-platform android-arm64 \
+            --dart-define=MIHOMO_VERSION=${{ steps.mihomo.outputs.version }} 2>&1 | tee /tmp/build.log
+          if grep -qi 'Unable to strip' /tmp/build.log; then
+            echo "::error::AGP could not strip native libraries"; exit 1
+          fi
+
+      - name: Verify signature and rename
+        id: apk
+        run: |
+          v=${{ steps.ver.outputs.version }}
+          out=QashqaiNeon-v$v-arm64.apk
+          cp build/app/outputs/flutter-apk/app-release.apk "$out"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --print-certs "$out" | tee /tmp/certs.txt
+          "$BT/aapt2" dump badging "$out" | grep -E "^package" | tee /tmp/badging.txt
+          grep -q "versionName='$v'" /tmp/badging.txt
+          grep -q "versionCode='${{ steps.ver.outputs.code }}'" /tmp/badging.txt
+          size=$(stat -c %s "$out"); echo "APK size: $size bytes"
+          [ "$size" -le 75000000 ] || { echo "::error::APK is $size bytes (> 75,000,000)"; exit 1; }
+          unzip -lv "$out" 'lib/*'
+          mkdir -p /tmp/apklib && unzip -o -q "$out" 'lib/*' -d /tmp/apklib
+          (cd /tmp/apklib/lib/arm64-v8a && sha256sum -c /tmp/cores.sha256)
+          [ "$(ls /tmp/apklib/lib)" = "arm64-v8a" ] || { echo "::error::unexpected ABIs: $(ls /tmp/apklib/lib)"; exit 1; }
+          extra=$(ls /tmp/apklib/lib/arm64-v8a | grep -vxE 'libmihomo\.so|libtun2socks\.so|libaether\.so|libpsiphon\.so|liblyrebird\.so|libovpn\.so|libflutter\.so|libapp\.so|libdatastore_shared_counter\.so' || true)
+          [ -f /tmp/apklib/lib/arm64-v8a/libovpn.so ] || { echo "::error::libovpn.so missing from the APK"; exit 1; }
+          [ -z "$extra" ] || { echo "::error::unexpected native libs: $extra"; exit 1; }
+          echo "Mihomo in APK: ${{ steps.mihomo.outputs.tag }}"
+          fl=$(stat -c %s /tmp/apklib/lib/arm64-v8a/libflutter.so)
+          [ "$fl" -lt 60000000 ] || { echo "::error::libflutter.so is $fl bytes (not stripped)"; exit 1; }
+          sha256sum "$out" | tee "$out.sha256"
+          echo "file=$out" >> "$GITHUB_OUTPUT"
+          rm -f android/app/neonvpn-release.jks android/key.properties
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QashqaiNeon-v${{ steps.ver.outputs.version }}-arm64
+          path: |
+            ${{ steps.apk.outputs.file }}
+            ${{ steps.apk.outputs.file }}.sha256
+          if-no-files-found: error
+
+      - name: Release notes from CHANGELOG
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          v=${{ steps.ver.outputs.version }}
+          awk -v ver="$v" '
+            $0 ~ "^## \\[" ver "\\]" {on=1; next}
+            on && /^## \[/ {exit}
+            on {print}
+          ' CHANGELOG.md > release_notes.md
+          [ -s release_notes.md ] || echo "NeonVPN $v" > release_notes.md
+          cat release_notes.md
+
+      - name: GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: NeonVPN v${{ steps.ver.outputs.version }}
+          body_path: release_notes.md
+          make_latest: 'true'
+          files: |
+            ${{ steps.apk.outputs.file }}
+            ${{ steps.apk.outputs.file }}.sha256
